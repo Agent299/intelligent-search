@@ -11,7 +11,6 @@ from contextlib import asynccontextmanager
 from typing import Annotated
 
 from fastapi import FastAPI, HTTPException, Query, Response
-from opensearchpy import AsyncOpenSearch
 from prometheus_fastapi_instrumentator import Instrumentator
 from pydantic import BaseModel, ConfigDict
 from pydantic.alias_generators import to_camel
@@ -26,7 +25,7 @@ from common.schemas import EventType, SearchResponse, SortBy
 from ranking.model import load_ranker  # isort: skip  (loads LightGBM before torch, see ranking.model)
 from ranking.serving import Reranker
 from search_service import hot_list
-from search_service.backend import GuardedOpenSearch, SearchUnavailable
+from search_service.backend import GuardedOpenSearch, SearchUnavailable, connect_opensearch
 from search_service.cache import QueryCache
 from search_service.discovery import Discovery
 from search_service.engine import EmptyQuery, SearchEngine, SearchRequest
@@ -55,8 +54,7 @@ def create_app(engine: SearchEngine | None = None) -> FastAPI:
         resources, background, sink = [], [], None
         if engine is None:
             s = get_settings()
-            os_raw = AsyncOpenSearch(s.opensearch_hosts, timeout=s.opensearch_timeout_s,
-                                     max_retries=max(1, len(s.opensearch_hosts) - 1))  # try the other nodes
+            os_raw = connect_opensearch(s.opensearch_hosts, s.opensearch_timeout_s)
             os_client = GuardedOpenSearch(os_raw)
             redis = connect_redis()
             sink = EventSink(await start_producer(s.kafka_bootstrap), redis)

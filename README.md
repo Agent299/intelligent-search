@@ -949,11 +949,16 @@ slowing arrivals, and it needs no new dependency. Queries are drawn from the log
 
 | Target RPS | Achieved | Requests | Errors | P50 | P90 | P95 | P99 | Max |
 |---|---|---|---|---|---|---|---|---|
-| 20 | 20.0 | 1,200 | 0 | 26 ms | 36 ms | 48 ms | 437 ms | 4.0 s |
+| 20 | 20.0 | 1,200 | 0 | 39 ms | 63 ms | 204 ms | 2.2 s | 3.9 s |
 
-Both NFRs hold (P90 < 1 s, P99 < 5 s). Path mix: fast path 80%, results cache 11%, warm 4%, L2 2%, L1 2%, LLM
-fallback 0.6%. The fallback's P90 is 4.0 s, inside the P99 budget only because it is rare: if the fallback rate
+Both NFRs hold (P90 < 1 s, P99 < 5 s). Path mix: fast path 81%, results cache 11%, warm 5%, L2 2%, L1 1%, LLM
+fallback 0.4%. The fallback's P90 is 3.9 s, inside the P99 budget only because it is rare: if the fallback rate
 rose above ~1% the P99 target would be at risk, which is what `FallbackRateHigh` alerts on.
+
+This run (2026-12-19) started with most query embeddings expired from the cache (7-day TTL). Repeated with them cached:
+P50 26 ms, P90 34 ms, P99 48 ms, in line with the first run in October (26 / 36 / 437 ms). Outage handling did not
+slow search: the code before and after it, alternated on a separate copy with empty caches and no LLM, gave P50 41 ms
+and P99 65–68 ms both times.
 
 **Integration tests** (`make test-integration`, `tests/test_integration.py`): 11 tests through the public HTTP API
 only, so they also work against a deployed service: case-study queries return results, gibberish returns an
@@ -1137,7 +1142,8 @@ comparable quality on spot checks); online rewrite **≈ $0.0001–0.0002 per fi
 | "Dorm party" fallback returned 9 themed plate sets, no chips or soda | Categories boost instead of filter (decision 18) |
 | String lights filled the dorm-party page | Per-keyword k-NN + interleaving (decision 19) |
 | Unit tests wrote fake rewrites into the real `smart_query_cache` (overwrote the real "dorm party" row) | The Postgres writer is now injected (`persist=`), tests pass none; leaked rows deleted and the real row restored from its memoized rewrite (no LLM call). Verified a full test run leaves the DB unchanged |
-| Search and training segfaulted (exit 139) once LightGBM ran after torch had embedded anything | Two OpenMP runtimes on macOS (torch's bundled libomp + Homebrew's). `ranking.model` imports LightGBM first; torch then reuses that runtime. Linux is unaffected |
+| Search and training segfaulted (exit 139) once LightGBM ran after torch had embedded anything | Two OpenMP runtimes on macOS (torch's bundled libomp + Homebrew's). `ranking.model` imports LightGBM first; torch then reuses that runtime. Linux is unaffected. On a Mac this holds for the default GPU device only: embedding on the CPU still crashes next to LightGBM unless `OMP_NUM_THREADS=1` |
+| A load test failed 802 of 1,200 requests: the search process aborted (December) | Two uncached queries embedding at once on Apple's GPU (Metal assertion in the crash report; rare, not reproduced on demand). `common.embeddings` now encodes one query at a time there |
 | Training printed nothing before crashing | stdout to a pipe is block-buffered, so the progress lines died with the process; diagnosed with `python -X faulthandler` and `-u` |
 
 ---
@@ -1150,6 +1156,7 @@ shows a notice) and is counted in `search_degraded_total{mode}`, which fires the
 | What fails | What happens |
 |---|---|
 | One of the two retrievers | The other one answers (`partial`). No LLM call: confidence is low because evidence is missing, not because the query is hard |
+| One of several OpenSearch nodes | Calls that fail or time out are tried on another node, and the client avoids the bad one for a while. Needs replicas (below). A node that hangs rather than dies makes searches slow until the cluster drops it |
 | OpenSearch completely | Hot queries (the L1 hot list) get their last good page from Redis, up to 24 h old (`stale`). Everything else gets HTTP 503 with `Retry-After` |
 | Redis | Caches, personalization and "pairs well with" are skipped; each call gives up after 0.25 s |
 | Kafka | Searches are unaffected. A producer that was connected buffers briefly and reconnects; if Kafka was down at startup, the service keeps retrying (every 5–60 s). Lost events are counted |
@@ -1184,8 +1191,26 @@ each, so the defaults keep one copy.
 | Kafka down at startup | reconnected by itself 39 s after Kafka started, no events lost after that |
 | Kafka restarted mid-run | searches answered; the 3 events sent meanwhile were delivered afterwards |
 
-**Not covered.** Running with replicas on a real multi-node cluster, and Sonnet standing in on the live API, are
-covered by unit tests only. Postgres must be up when the search service starts (spelling dictionary, taxonomy), but not
+On a temporary three-node cluster (one replica, a copy of the catalog, 10 searches/s, no LLM):
+
+| Outage | Result |
+|---|---|
+| Node killed (data node once, elected manager three times) | no failed searches in the 25 s after each kill. In one early run, before timeouts were retried, 126 searches got a 503 while the killed node rejoined; not seen in two runs since |
+| Node frozen for 25 s (accepts connections, never answers) | before: 296 of 503 searches got a 503, because timeouts were not retried and opened the circuit for the healthy nodes too. With `connect_opensearch` retrying them: 0 of 504 failed, but P50 was 2 s and P99 9 s |
+| Only copy of the semantic index lost | keyword results, `degraded: true`, no LLM calls; one query in five had no keyword match and came back empty |
+| Only copy of the product index lost | hot queries: saved pages in 15–31 ms; others: 503 in ~0.15 s; normal 3.5 s after the index returned |
+
+On the real Anthropic API, with only the Haiku connection broken (total cost $0.05):
+
+| Outage | Result |
+|---|---|
+| Haiku refuses connections | Sonnet answered 11 of 12 queries in 2.0–3.1 s; the other hit the 4 s budget and got fast-path results |
+| Haiku hangs | the first 5 searches waited 4 s and got fast-path results, then the circuit opened and Sonnet answered 2 of 3 |
+| Haiku returns | used again after the 30 s cool-down |
+| Failover cap reached (set to 2) | no further Sonnet calls; fast-path results in under 0.1 s |
+
+**Not covered.** The cluster ran on one laptop, so separate machines, network partitions and Kafka replication are
+untested. With a frozen node P99 exceeds the 5 s target. Postgres must be up when the search service starts (spelling dictionary, taxonomy), but not
 after that. There is no second region and no second LLM provider.
 
 ---
@@ -1193,7 +1218,7 @@ after that. There is no second region and no second LLM provider.
 ## Testing
 
 ```bash
-make test              # 154 unit tests, no network, API calls or writes to real infrastructure
+make test              # 156 unit tests, no network, API calls or writes to real infrastructure
 make test-integration  # 11 tests against the running stack (SEARCH_URL, default http://localhost:8000)
 make lint     # ruff
 ```
