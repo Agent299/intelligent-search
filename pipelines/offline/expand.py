@@ -71,7 +71,7 @@ async def submit(run_id: str) -> int:
     if not segs:
         return 0
     s = get_settings()
-    os_client, redis = AsyncOpenSearch(s.opensearch_url, timeout=30), Redis.from_url(s.redis_url)
+    os_client, redis = AsyncOpenSearch(s.opensearch_hosts, timeout=30), Redis.from_url(s.redis_url)
     try:
         alts = await alternatives(Retriever(os_client), EmbeddingService(redis), [entity_text(x) for x in segs])
     finally:
@@ -95,7 +95,7 @@ async def _zero_result_ids(job: BatchJob, ids: list[str]) -> list[str]:
     """Compiled queries that return nothing in stock: the chosen product types don't exist in the catalog, so
     they are escalation candidates (routing: escalate_on_invalid). Attributes only boost, so they never cause
     this (decision 26)."""
-    os_client = AsyncOpenSearch(get_settings().opensearch_url, timeout=30)
+    os_client = AsyncOpenSearch(get_settings().opensearch_hosts, timeout=30)
     stock = SearchFilters().product_index_clauses()
     try:
         zero = []
@@ -137,7 +137,7 @@ async def write_caches(run_id: str) -> int:
     s = get_settings()
     version = int(time.time())
     related = await asyncio.to_thread(_log_related, [it["meta"]["normalized_query"] for it in done])
-    os_client, redis = AsyncOpenSearch(s.opensearch_url, timeout=30), Redis.from_url(s.redis_url)
+    os_client, redis = AsyncOpenSearch(s.opensearch_hosts, timeout=30), Redis.from_url(s.redis_url)
     try:
         vectors = await EmbeddingService(redis).embed([it["inputs"]["query"] for it in done], "query")
         rows = []
@@ -175,7 +175,7 @@ async def recompile_caches() -> int:
         if e:
             updated.append((r["normalized_query"], {**r["es_query"], "query": compile_expansion(
                 e["product_types"], e["must_attributes"], e["taxonomy_path"])}))
-    os_client = AsyncOpenSearch(get_settings().opensearch_url, timeout=30)
+    os_client = AsyncOpenSearch(get_settings().opensearch_hosts, timeout=30)
     try:
         for q, es_query in updated:
             await os_client.update(index=WARM_QUERY_CACHE_INDEX, id=query_hash(q), body={"doc": {"es_query": es_query}})

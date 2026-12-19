@@ -1,5 +1,6 @@
-"""Per-model circuit breaker (doc p.158, p.180): after repeated failures stop calling a model for a
-cool-down period so requests go straight to the next model in the chain instead of waiting on timeouts."""
+"""Circuit breaker (doc p.158, p.180): after repeated failures stop calling a dependency for a cool-down period, so
+requests go straight to the alternative instead of waiting on timeouts. The gateway keeps one per model (next model
+in the chain); the search service keeps one for OpenSearch (backup results)."""
 
 import time
 from enum import StrEnum
@@ -40,6 +41,11 @@ class CircuitBreaker:
     def record_success(self) -> None:
         self._failures = 0
         self._opened_at = None
+        self._trial_in_flight = False
+
+    def release(self) -> None:
+        """The call ended without saying anything about the dependency (cancelled, bad request): free the trial
+        slot, or a half-open breaker would wait for that trial forever."""
         self._trial_in_flight = False
 
     def record_failure(self) -> None:

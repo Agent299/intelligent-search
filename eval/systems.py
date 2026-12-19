@@ -56,7 +56,7 @@ class NoResultsCache(QueryCache):
 
 async def run(systems: list[str]) -> dict[str, Path]:
     s = get_settings()
-    os_client, redis = AsyncOpenSearch(s.opensearch_url, timeout=30), Redis.from_url(s.redis_url)
+    os_client, redis = AsyncOpenSearch(s.opensearch_hosts, timeout=30), Redis.from_url(s.redis_url)
     gateway = GatewayClient(s.genai_gateway_url)
     spell = await asyncio.to_thread(build_spell_corrector)
     embeddings, retriever = EmbeddingService(redis), Retriever(os_client)

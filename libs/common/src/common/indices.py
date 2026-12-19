@@ -23,7 +23,7 @@ def _knn_vector(dim: int) -> dict[str, Any]:
 
 def product_search_mapping() -> dict[str, Any]:
     return {
-        "settings": {"number_of_shards": 1, "number_of_replicas": 0},
+        "settings": {"number_of_shards": 1, "number_of_replicas": get_settings().opensearch_replicas},
         "mappings": {
             "properties": {
                 "product_id": {"type": "keyword"},
@@ -52,7 +52,8 @@ def product_search_mapping() -> dict[str, Any]:
 
 def semantic_search_mapping(dim: int) -> dict[str, Any]:
     return {
-        "settings": {"index.knn": True, "number_of_shards": 1, "number_of_replicas": 0},
+        "settings": {"index.knn": True, "number_of_shards": 1,
+                     "number_of_replicas": get_settings().opensearch_replicas},
         "mappings": {
             "properties": {
                 "product_id": {"type": "keyword"},
@@ -68,7 +69,8 @@ def semantic_search_mapping(dim: int) -> dict[str, Any]:
 
 def warm_query_cache_mapping(dim: int) -> dict[str, Any]:
     return {
-        "settings": {"index.knn": True, "number_of_shards": 1, "number_of_replicas": 0},
+        "settings": {"index.knn": True, "number_of_shards": 1,
+                     "number_of_replicas": get_settings().opensearch_replicas},
         "mappings": {
             "properties": {
                 "normalized_query": {"type": "keyword"},
@@ -100,7 +102,7 @@ def semantic_document(name: str, brand: str | None, category_path: str | None,
 
 
 def get_opensearch() -> OpenSearch:
-    return OpenSearch(get_settings().opensearch_url, timeout=10)
+    return OpenSearch(get_settings().opensearch_hosts, timeout=10)
 
 
 def ensure_indices(client: OpenSearch | None = None, recreate: bool = False) -> None:
@@ -115,6 +117,12 @@ def ensure_indices(client: OpenSearch | None = None, recreate: bool = False) -> 
             client.indices.delete(index=name)
         if not client.indices.exists(index=name):
             client.indices.create(index=name, body=body)
+            continue
+        # the replica count is the one setting that can change on a live index, without reindexing
+        want = body["settings"]["number_of_replicas"]
+        current = next(iter(client.indices.get_settings(index=name).values()))["settings"]["index"]
+        if int(current["number_of_replicas"]) != want:
+            client.indices.put_settings(index=name, body={"index": {"number_of_replicas": want}})
 
 
 if __name__ == "__main__":

@@ -2,7 +2,7 @@
 
     GET  /v1/search?q=&userId=&sessionId=&page=&pageSize=&filters=&sortBy=&debug=
     POST /v1/events   {"searchId", "type": "click"|"add_to_cart"|"purchase", "productId"}
-    GET  /healthz, /metrics
+    GET  /healthz (process is up), /readyz (can answer searches; for load balancers), /metrics
 """
 
 import asyncio
@@ -10,30 +10,31 @@ import logging
 from contextlib import asynccontextmanager
 from typing import Annotated
 
-from aiokafka import AIOKafkaProducer
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, HTTPException, Query, Response
 from opensearchpy import AsyncOpenSearch
 from prometheus_fastapi_instrumentator import Instrumentator
 from pydantic import BaseModel, ConfigDict
 from pydantic.alias_generators import to_camel
-from redis.asyncio import Redis
 
 from common.config import get_settings
 from common.embedding_service import EmbeddingService
 from common.embeddings import warm_up
 from common.metrics import register_process_metrics
+from common.redis_client import connect_redis
 from common.schemas import EventType, SearchResponse, SortBy
 
 from ranking.model import load_ranker  # isort: skip  (loads LightGBM before torch, see ranking.model)
 from ranking.serving import Reranker
 from search_service import hot_list
+from search_service.backend import GuardedOpenSearch, SearchUnavailable
 from search_service.cache import QueryCache
 from search_service.discovery import Discovery
 from search_service.engine import EmptyQuery, SearchEngine, SearchRequest
-from search_service.events import EventSink
+from search_service.events import EventSink, keep_connecting, start_producer
 from search_service.fallback import FallbackPath, upsert_smart_cache
 from search_service.filters import FilterError, parse_filters
 from search_service.gateway_client import GatewayClient
+from search_service.health import Readiness, opensearch_probe
 from search_service.retrieval import Retriever
 from search_service.taxonomy import TaxonomyIndex
 from search_service.vocab import build_spell_corrector
@@ -48,25 +49,19 @@ class InteractionEvent(BaseModel):
     product_id: str
 
 
-async def _start_producer(bootstrap: str) -> AIOKafkaProducer | None:
-    producer = AIOKafkaProducer(bootstrap_servers=bootstrap, linger_ms=50)
-    try:
-        await asyncio.wait_for(producer.start(), timeout=5)
-        return producer
-    except Exception:
-        log.warning("Kafka unavailable: analytic events will be dropped", exc_info=True)
-        return None
-
-
 def create_app(engine: SearchEngine | None = None) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI):
-        resources, follower = [], None
+        resources, background, sink = [], [], None
         if engine is None:
             s = get_settings()
-            os_client = AsyncOpenSearch(s.opensearch_url, timeout=5)
-            redis = Redis.from_url(s.redis_url)
-            producer = await _start_producer(s.kafka_bootstrap)
+            os_raw = AsyncOpenSearch(s.opensearch_hosts, timeout=s.opensearch_timeout_s,
+                                     max_retries=max(1, len(s.opensearch_hosts) - 1))  # try the other nodes
+            os_client = GuardedOpenSearch(os_raw)
+            redis = connect_redis()
+            sink = EventSink(await start_producer(s.kafka_bootstrap), redis)
+            if sink.producer is None:
+                background.append(asyncio.create_task(keep_connecting(sink, s.kafka_bootstrap)))
             embeddings = EmbeddingService(redis)
             spell = await asyncio.to_thread(build_spell_corrector)
             await asyncio.to_thread(warm_up)  # load the model now, not on the first uncached query
@@ -77,22 +72,27 @@ def create_app(engine: SearchEngine | None = None) -> FastAPI:
                 taxonomy = await TaxonomyIndex.build(embeddings)
                 fallback = FallbackPath(retriever, embeddings, gateway, taxonomy, redis, os_client,
                                         persist=upsert_smart_cache)
-            cache = QueryCache(redis, os_client, s.warm_tier_min_similarity, s.results_cache_ttl_s)
+            cache = QueryCache(redis, os_client, s.warm_tier_min_similarity, s.results_cache_ttl_s,
+                               s.results_backup_ttl_s)
             await hot_list.load(cache)
-            follower = asyncio.create_task(hot_list.follow_updates(cache))
-            app.state.engine = SearchEngine(retriever, embeddings, spell, EventSink(producer, redis), s, fallback,
+            background.append(asyncio.create_task(hot_list.follow_updates(cache)))
+            app.state.engine = SearchEngine(retriever, embeddings, spell, sink, s, fallback,
                                             cache, Discovery(redis, retriever), Reranker(redis, load_ranker()))
-            resources = [os_client, redis, producer, gateway]
+            probes = {"opensearch": opensearch_probe(os_raw), "redis": redis.ping, "kafka": sink.connected}
+            if gateway is not None:
+                probes["gateway"] = gateway.healthy
+            app.state.readiness = Readiness(probes, lambda: bool(cache.hot))
+            resources = [os_raw, redis, gateway]
         else:
             app.state.engine = engine
         yield
-        if follower is not None:
-            follower.cancel()
+        for task in background:
+            task.cancel()
+        if sink is not None and sink.producer is not None:
+            await sink.producer.stop()
         for r in resources:
-            if r is None:
-                continue
-            closer = getattr(r, "stop", None) or getattr(r, "aclose", None) or r.close
-            await closer()
+            if r is not None:
+                await (getattr(r, "aclose", None) or r.close)()
 
     app = FastAPI(title="Search service", lifespan=lifespan)
     register_process_metrics("search_service")
@@ -101,6 +101,16 @@ def create_app(engine: SearchEngine | None = None) -> FastAPI:
     @app.get("/healthz")
     async def healthz() -> dict:
         return {"status": "ok"}
+
+    @app.get("/readyz")
+    async def readyz(response: Response) -> dict:
+        readiness: Readiness | None = getattr(app.state, "readiness", None)
+        if readiness is None:  # engine injected (tests)
+            return {"status": "ready", "checks": {}}
+        ready, body = await readiness.check()
+        if not ready:
+            response.status_code = 503
+        return body
 
     @app.get("/v1/search", response_model=SearchResponse, response_model_by_alias=True,
              response_model_exclude_none=True)
@@ -121,6 +131,8 @@ def create_app(engine: SearchEngine | None = None) -> FastAPI:
             return await app.state.engine.search(req)
         except (FilterError, EmptyQuery) as e:
             raise HTTPException(422, str(e)) from e
+        except SearchUnavailable as e:
+            raise HTTPException(503, "search is temporarily unavailable", headers={"Retry-After": "5"}) from e
 
     @app.post("/v1/events", status_code=202)
     async def events(evt: InteractionEvent) -> dict:

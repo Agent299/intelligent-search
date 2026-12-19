@@ -17,6 +17,7 @@
   --path-warm: #c98500;
   --path-fast_path: #d55181;
   --path-fallback: #008300;
+  --path-stale: #8b6fd6;
   color-scheme: light;
 }
 
@@ -135,6 +136,7 @@ main { max-width: 1240px; margin: 0 auto; padding: 16px; }
 .path-warm { --path-color: var(--path-warm); }
 .path-fast_path { --path-color: var(--path-fast_path); }
 .path-fallback { --path-color: var(--path-fallback); }
+.path-stale { --path-color: var(--path-stale); }
 
 .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); gap: 16px; margin-top: 12px; }
 

@@ -14,11 +14,10 @@ from typing import Any
 from fastapi import FastAPI, HTTPException
 from prometheus_fastapi_instrumentator import Instrumentator
 from pydantic import BaseModel, Field, ValidationError
-from redis.asyncio import Redis
 
-from common.config import get_settings
 from common.embeddings import warm_up
 from common.metrics import register_process_metrics
+from common.redis_client import connect_redis
 from genai_gateway.core import Gateway, GatewayResult, GatewayUnavailable, UnknownTask
 from genai_gateway.embed import EmbeddingService, Kind
 from genai_gateway.llm import AnthropicCaller
@@ -43,7 +42,7 @@ def create_app(gateway: Gateway | None = None, embeddings: EmbeddingService | No
     async def lifespan(app: FastAPI):
         redis = None
         if embeddings is None:
-            redis = Redis.from_url(get_settings().redis_url)
+            redis = connect_redis()
             await asyncio.to_thread(warm_up)  # load the embedding model now, not on the first cache miss
         app.state.gateway = gateway or Gateway(caller=AnthropicCaller())
         app.state.embeddings = embeddings or EmbeddingService(redis)

@@ -20,7 +20,7 @@ class LLMResult:
 
 
 class TransientLLMError(Exception):
-    """Timeouts, connection errors, 429 and 5xx: count against the model's circuit breaker."""
+    """Timeouts, connection errors, 429, 5xx and a missing model: count against the model's circuit breaker."""
 
 
 class LLMCaller(Protocol):
@@ -48,9 +48,9 @@ class AnthropicCaller:
         except (anthropic.APITimeoutError, anthropic.APIConnectionError, anthropic.RateLimitError) as e:
             raise TransientLLMError(type(e).__name__) from e
         except anthropic.APIStatusError as e:
-            if e.status_code >= 500:
+            if e.status_code >= 500 or e.status_code == 404:  # 404: the model was retired or isn't available
                 raise TransientLLMError(f"HTTP {e.status_code}") from e
-            raise  # 4xx other than 429 is a request bug, not an outage
+            raise  # any other 4xx is a request bug, not an outage
         u = msg.usage
         return LLMResult(
             text=next((b.text for b in msg.content if b.type == "text"), ""),

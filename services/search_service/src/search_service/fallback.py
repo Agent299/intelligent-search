@@ -4,7 +4,7 @@ rewrite the query into system terms, compile the rewrite into a search, and retr
 Cost controls:
 - only low-confidence / zero-result queries get here (~the doc's P99 slice)
 - the rewrite (Tier 1, Haiku) is memoized in Redis per normalized query, including 'no usable rewrite', so a
-  repeated query never pays twice
+  repeated query never pays twice; identical queries arriving together share one call
 - the prompt carries ~20 embedding-preselected categories, not the whole taxonomy
 - compiling the rewrite into a query is code (Tier 0)
 
@@ -80,6 +80,7 @@ class FallbackPath:
         self.os_client = os_client
         self.persist = persist  # writes the persistent smart_query_cache tier; None disables it
         self._background: set[asyncio.Task] = set()
+        self._rewriting: dict[str, asyncio.Task[Rewrite | None]] = {}  # memo key -> LLM call in flight
 
     async def run(self, normalized_query: str, query_vector: list[float],
                   filters: SearchFilters) -> FallbackResult | None:
@@ -102,22 +103,35 @@ class FallbackPath:
     # -- rewrite (memoized) --
 
     async def _get_rewrite(self, normalized: str, query_vector: list[float]) -> tuple[Rewrite | None, bool]:
+        """(rewrite, reused): reused when it came from the memo or from another request's call."""
         key = f"rewrite:v1:{query_hash(normalized)}"
         memo = await self._memo_get(key)
         if memo is not None:
             OUTCOMES.labels("memo_hit").inc()
             return (Rewrite(**memo) if memo else None), True
+        task = self._rewriting.get(key)
+        joined = task is not None
+        if joined:
+            OUTCOMES.labels("joined").inc()
+        else:
+            task = asyncio.create_task(self._rewrite(key, normalized, query_vector))
+            self._rewriting[key] = task
+            task.add_done_callback(lambda _: self._rewriting.pop(key, None))
+        # shield: one shopper leaving must not cancel the call the others are waiting for
+        return await asyncio.shield(task), joined
+
+    async def _rewrite(self, key: str, normalized: str, query_vector: list[float]) -> Rewrite | None:
         candidates = self.taxonomy.candidates(query_vector) if self.taxonomy else []
         result = await self.gateway.rewrite(normalized, candidates)
         if result is None:  # gateway down / timed out: don't memoize, try again next time
             OUTCOMES.labels("gateway_error").inc()
-            return None, False
+            return None
         out = result.get("output") or {}
         rewrite = Rewrite(keywords=out.get("keywords", []), attributes=out.get("attributes", []),
                           categories=out.get("categories", []))
         valid = result.get("valid") and rewrite.usable
         await self._memo_set(key, rewrite.__dict__ if valid else {}, MEMO_TTL_S if valid else MEMO_EMPTY_TTL_S)
-        return (rewrite if valid else None), False
+        return rewrite if valid else None
 
     async def _memo_get(self, key: str) -> dict | None:
         if self.redis is None:

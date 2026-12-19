@@ -1,9 +1,11 @@
 """Analytic event emission (doc p.166) and click attribution.
 
 Search must never fail or slow down because analytics is unavailable: Kafka sends are fire-and-forget and
-every failure is counted, not raised.
+every failure is counted, not raised. If Kafka is down at startup, `keep_connecting` attaches a producer once it
+is back.
 """
 
+import asyncio
 import json
 import logging
 import uuid
@@ -22,12 +24,44 @@ EMIT_ERRORS = Counter("search_event_emit_errors_total", "Analytic events that co
 # discovery CTR = pairs clicks / search_pairs_shown_total; conversion = purchases / searches.
 INTERACTIONS = Counter("search_interactions_total", "Clicks, add-to-carts and purchases", ["type", "surface"])
 CONTEXT_TTL_S = 3600
+START_TIMEOUT_S = 5
+SEND_TIMEOUT_S = 2      # send() only buffers, but waits for metadata when no broker answers
+RECONNECT_MAX_S = 60
+
+
+async def start_producer(bootstrap: str) -> AIOKafkaProducer | None:
+    producer = AIOKafkaProducer(bootstrap_servers=bootstrap, linger_ms=50, acks="all")
+    try:
+        await asyncio.wait_for(producer.start(), timeout=START_TIMEOUT_S)
+        return producer
+    except Exception as e:
+        log.warning("Kafka unavailable, analytic events are being dropped: %s", e)
+        await producer.stop()
+        return None
+
+
+async def keep_connecting(sink: "EventSink", bootstrap: str, start=start_producer, delay_s: float = 5) -> None:
+    """Background task for when Kafka was down at startup. A producer that did start reconnects by itself."""
+    while sink.producer is None:
+        await asyncio.sleep(delay_s)
+        delay_s = min(delay_s * 2, RECONNECT_MAX_S)
+        sink.producer = await start(bootstrap)
+    log.info("Kafka is back: analytic events resume")
+
+
+def _count_undelivered(delivery: asyncio.Future) -> None:
+    if delivery.cancelled() or delivery.exception() is not None:
+        EMIT_ERRORS.labels("kafka").inc()
 
 
 class EventSink:
     def __init__(self, producer: AIOKafkaProducer | None, redis: Redis | None):
         self.producer = producer
         self.redis = redis
+
+    async def connected(self) -> bool:
+        """Readiness probe: can the producer reach a broker?"""
+        return self.producer is not None and bool(await self.producer.client.fetch_all_metadata())
 
     async def search(self, *, search_id: str, user_id: str | None, session_id: str | None, raw_query: str,
                      filters: dict[str, str], search_type: SearchType, displayed: list[str],
@@ -76,10 +110,13 @@ class EventSink:
 
     async def _send(self, event: AnalyticEvent) -> None:
         if self.producer is None:
+            EMIT_ERRORS.labels("kafka").inc()
             return
         try:
             key = (event.session_id or event.search_id or "").encode()
-            await self.producer.send(QUERY_LOGS, event.model_dump_json().encode(), key=key)  # buffered, not awaited
+            delivery = await asyncio.wait_for(
+                self.producer.send(QUERY_LOGS, event.model_dump_json().encode(), key=key), SEND_TIMEOUT_S)
+            delivery.add_done_callback(_count_undelivered)  # buffered: the request doesn't wait for delivery
         except Exception:
             EMIT_ERRORS.labels("kafka").inc()
             log.warning("failed to emit analytic event", exc_info=True)

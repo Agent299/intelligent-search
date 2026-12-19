@@ -69,7 +69,7 @@ def stratified(queries: list[dict], limit: int, seed: int = 3) -> list[str]:
 
 
 def product_text(ids: list[str]) -> dict[str, dict]:
-    client = OpenSearch(get_settings().opensearch_url, timeout=30)
+    client = OpenSearch(get_settings().opensearch_hosts, timeout=30)
     docs = client.mget(index=PRODUCT_SEARCH_INDEX, body={"ids": ids}, _source=["name", "category_path"])["docs"]
     return {d["_id"]: d["_source"] for d in docs if d.get("found")}
 

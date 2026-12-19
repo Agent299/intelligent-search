@@ -50,10 +50,13 @@ tasks:
     timeout_s: 6.0
 
   rewrite:                   # online fallback path; doc allows P99 < 3-5 s for this ~1% of traffic.
-    chain: [claude-haiku-5-5]  # measured Haiku latency 1.4-2.3 s (2026-10-14), so 1.5 s timed out 2/3 calls
+    # Haiku answers; Sonnet (~20x the price) only stands in while Haiku is failing, and at most failover_max_per_hour
+    # times. An error moves on at once; a timeout uses up the budget, so Sonnet takes over when the breaker opens.
+    chain: [claude-haiku-5-5, claude-sonnet-5-5]
     effort: low
     mode: sync
-    timeout_s: 4.0
+    timeout_s: 4.0             # measured Haiku latency 1.4-2.3 s (2026-10-14): 1.5 s timed out 2/3 calls
+    failover_max_per_hour: 200
 
   label:                     # golden-set relevance grades, drafted for human review (cost policy tier 3)
     chain: [claude-opus-5-5]

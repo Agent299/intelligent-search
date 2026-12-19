@@ -155,7 +155,7 @@ async def run() -> None:
     register_process_metrics("nrt_detector")
     start_http_server(s.nrt_metrics_port)
     spell = await asyncio.to_thread(build_spell_corrector)
-    os_client, redis = AsyncOpenSearch(s.opensearch_url, timeout=10), Redis.from_url(s.redis_url)
+    os_client, redis = AsyncOpenSearch(s.opensearch_hosts, timeout=10), Redis.from_url(s.redis_url)
     gateway = GatewayClient(s.genai_gateway_url, timeout_s=8.0)
     engine = SearchEngine(Retriever(os_client), EmbeddingService(redis), spell, EventSink(None, None), s)
     cache = QueryCache(redis, os_client, s.warm_tier_min_similarity, s.results_cache_ttl_s)

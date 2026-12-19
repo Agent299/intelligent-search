@@ -17,7 +17,7 @@ export type Product = {
 export type FacetValue = { value: string; label: string; count: number };
 
 export type SearchDebug = {
-  servedBy: "results_cache" | "l1" | "l2" | "warm" | "fast_path" | "fallback";
+  servedBy: "results_cache" | "l1" | "l2" | "warm" | "fast_path" | "fallback" | "stale";
   confidence?: number;
   latencyMs: number;
   fastPathConfidence?: number;
@@ -31,6 +31,7 @@ export type SearchResponse = {
   searchId: string;
   correctedQuery?: string;
   results: Product[];
+  degraded?: boolean;        // an outage: partial results, or saved ones with stale price and stock
   relatedSearches: string[];
   pairsWellWith: Product[];
   facets?: { brands: FacetValue[]; categories: FacetValue[]; priceMin?: number; priceMax?: number };
