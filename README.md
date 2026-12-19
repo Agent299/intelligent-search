@@ -1193,7 +1193,7 @@ after that. There is no second region and no second LLM provider.
 ## Testing
 
 ```bash
-make test              # 152 unit tests, no network, API calls or writes to real infrastructure
+make test              # 154 unit tests, no network, API calls or writes to real infrastructure
 make test-integration  # 11 tests against the running stack (SEARCH_URL, default http://localhost:8000)
 make lint     # ruff
 ```
