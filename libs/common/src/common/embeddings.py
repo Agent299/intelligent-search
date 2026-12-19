@@ -3,6 +3,7 @@
 bge models expect an instruction prefix on queries but not on documents.
 """
 
+import threading
 from functools import lru_cache
 
 import numpy as np
@@ -10,6 +11,7 @@ import numpy as np
 from common.config import get_settings
 
 QUERY_PREFIX = "Represent this sentence for searching relevant passages: "
+_gpu_lock = threading.Lock()
 
 
 @lru_cache
@@ -25,15 +27,24 @@ def _model():
         return SentenceTransformer(name)
 
 
+def _encode(texts: list[str], **kw) -> np.ndarray:
+    """One encode at a time on Apple's GPU, the default device on a Mac: PyTorch shares one Metal command stream
+    between threads, and two concurrent encodes can abort the whole process. CPU inference is thread-safe."""
+    model = _model()
+    if model.device.type != "mps":
+        return model.encode(texts, **kw)
+    with _gpu_lock:
+        return model.encode(texts, **kw)
+
+
 def warm_up() -> None:
     """Load the model now (call at service startup), independent of any embedding cache."""
-    _model().encode(["warm up"])
+    _encode(["warm up"])
 
 
 def embed_documents(texts: list[str], batch_size: int = 64) -> np.ndarray:
-    return _model().encode(texts, batch_size=batch_size, normalize_embeddings=True,
-                           show_progress_bar=len(texts) > 1000)
+    return _encode(texts, batch_size=batch_size, normalize_embeddings=True, show_progress_bar=len(texts) > 1000)
 
 
 def embed_queries(queries: list[str]) -> np.ndarray:
-    return _model().encode([QUERY_PREFIX + q for q in queries], normalize_embeddings=True)
+    return _encode([QUERY_PREFIX + q for q in queries], normalize_embeddings=True)
