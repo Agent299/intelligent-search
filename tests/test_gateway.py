@@ -3,8 +3,8 @@ import json
 import pytest
 from fastapi.testclient import TestClient
 
+from common.breaker import CircuitBreaker, State
 from genai_gateway.app import create_app
-from genai_gateway.breaker import CircuitBreaker, State
 from genai_gateway.config import load_routing
 from genai_gateway.core import Gateway, GatewayUnavailable, build_batch_request, next_model, parse_and_validate
 from genai_gateway.llm import LLMResult, TransientLLMError
@@ -56,7 +56,8 @@ def test_every_gateway_task_has_a_route_and_renders():
 
 def test_cost_policy_tiers_in_routing():
     r = load_routing()
-    assert r.tasks["rewrite"].chain == [HAIKU]  # online path stays on the cheap tier
+    rewrite = r.tasks["rewrite"]  # online path: Haiku answers, Sonnet only stands in for it, up to an hourly cap
+    assert rewrite.chain == [HAIKU, SONNET] and not rewrite.escalate_on_invalid and rewrite.failover_max_per_hour
     assert r.tasks["segment"].chain[0] == HAIKU and r.tasks["segment"].escalate_on_invalid
     assert r.tasks["judge"].chain == [OPUS]  # frontier only for evaluation
     assert r.cost_usd(HAIKU, 1_000_000, 0) == pytest.approx(0.10)
@@ -138,6 +139,33 @@ async def test_transient_errors_trip_breaker_and_later_calls_skip_the_model():
     assert sum(c["model"] == HAIKU for c in caller.calls) == 2  # no third call to the broken model
 
 
+REWRITE_INPUT = {"query": "dorm party", "candidate_categories": ["A > B"]}
+REWRITE_OK = json.dumps({"categories": ["A > B"], "attributes": [], "keywords": ["chips"]})
+
+
+async def test_rewrite_fails_over_to_sonnet_but_only_up_to_the_hourly_cap():
+    routing = load_routing().model_copy(deep=True)
+    routing.tasks["rewrite"].failover_max_per_hour = 2
+    caller = FakeCaller({HAIKU: [TransientLLMError("HTTP 529")] * 3, SONNET: [REWRITE_OK] * 3})
+    gw = Gateway(caller=caller, routing=routing)
+    for _ in range(2):
+        res = await gw.run("rewrite", REWRITE_INPUT)
+        assert res.model == SONNET and res.valid
+    with pytest.raises(GatewayUnavailable) as e:
+        await gw.run("rewrite", REWRITE_INPUT)
+    assert e.value.attempts[-1].outcome == "skipped_budget"
+    assert sum(c["model"] == SONNET for c in caller.calls) == 2
+
+
+async def test_a_crashed_trial_call_does_not_leave_the_breaker_stuck():
+    caller = FakeCaller({HAIKU: [TransientLLMError("x"), ValueError("bad request"), REWRITE_OK], SONNET: [REWRITE_OK]})
+    gw = Gateway(caller=caller, failure_threshold=1, reset_after_s=0.0)
+    await gw.run("rewrite", REWRITE_INPUT)  # opens Haiku's breaker; with no cool-down it is half-open at once
+    with pytest.raises(ValueError):
+        await gw.run("rewrite", REWRITE_INPUT)
+    assert (await gw.run("rewrite", REWRITE_INPUT)).model == HAIKU  # the trial slot was released
+
+
 async def test_refusal_and_bad_json_move_down_the_chain():
     caller = FakeCaller({HAIKU: [LLMResult(text="", stop_reason="refusal")], SONNET: ["not json"]})
     with pytest.raises(GatewayUnavailable) as e:
@@ -210,7 +238,7 @@ def test_http_endpoints():
 
 
 def test_http_returns_503_when_chain_exhausted():
-    caller = FakeCaller({HAIKU: [TransientLLMError("HTTP 529")]})
+    caller = FakeCaller({HAIKU: [TransientLLMError("HTTP 529")], SONNET: [TransientLLMError("HTTP 529")]})
     app = create_app(gateway=Gateway(caller=caller), embeddings=FakeEmbeddings())
     with TestClient(app) as client:
         r = client.post("/v1/llm/rewrite", json={"inputs": {"query": "x", "candidate_categories": []}})

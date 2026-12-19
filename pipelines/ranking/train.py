@@ -34,7 +34,7 @@ PARAMS = {
 
 
 def product_vectors(ids: set[str]) -> dict[str, np.ndarray]:
-    client = OpenSearch(get_settings().opensearch_url, timeout=60)
+    client = OpenSearch(get_settings().opensearch_hosts, timeout=60)
     out = {}
     for hit in scan(client, index=SEMANTIC_SEARCH_INDEX, query={"query": {"match_all": {}}},
                     _source=["embedding"], size=1000):

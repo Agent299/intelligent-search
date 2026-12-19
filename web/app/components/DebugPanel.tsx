@@ -8,6 +8,7 @@ const PATHS: Record<SearchDebug["servedBy"], { label: string; explain: string }>
   warm: { label: "Warm tier", explain: "A semantically similar cached query answered this one, with no LLM call." },
   fast_path: { label: "Fast path", explain: "Hybrid BM25 + k-NN retrieval, fused with RRF; confident enough on its own." },
   fallback: { label: "LLM fallback", explain: "Low confidence: Haiku rewrote the query, then retrieval ran again." },
+  stale: { label: "Saved results", explain: "OpenSearch is down: the last good results for this popular query." },
 };
 
 const fmt = (n?: number, digits = 2) => (n == null ? "—" : n.toFixed(digits));

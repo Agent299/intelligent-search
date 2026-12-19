@@ -18,7 +18,7 @@ DS = {"type": "prometheus", "uid": "prometheus"}
 BLUE, ORANGE, AQUA, YELLOW, MAGENTA, GREEN, VIOLET = ("#3987e5", "#d95926", "#199e70", "#c98500", "#d55181",
                                                       "#008300", "#9085e9")
 PATH_COLORS = {"results_cache": BLUE, "l1": ORANGE, "l2": AQUA, "warm": YELLOW, "fast_path": MAGENTA,
-               "fallback": GREEN}
+               "fallback": GREEN, "stale": VIOLET}
 TIER_COLORS = {"results": BLUE, "l1": ORANGE, "l2": AQUA, "warm_exact": YELLOW, "warm_similar": VIOLET}
 PERCENTILE_RAMP = {"p50": "#86b6ef", "p90": "#5598e7", "p95": "#2a78d6", "p99": "#1c5cab"}  # blue 250 -> 550
 GOOD, WARNING, CRITICAL = "#0ca30c", "#fab219", "#d03b3b"  # status palette, thresholds only
@@ -140,7 +140,8 @@ def build() -> dict:
     p.append(series("LLM attempts / s by outcome", [target(
         "sum by (outcome) (rate(gateway_llm_attempts_total[5m]))", "{{outcome}}")],
         "reqps", 8, y, w=8, colors={"ok": BLUE, "invalid": ORANGE, "timeout": AQUA, "error": YELLOW,
-                                    "refusal": MAGENTA, "truncated": GREEN, "skipped_open": VIOLET}))
+                                    "refusal": MAGENTA, "truncated": GREEN, "skipped_open": VIOLET,
+                                    "skipped_budget": "#8a8a85"}))
     p.append(series("LLM P95 latency by task", [target(
         "histogram_quantile(0.95, sum by (le, task) (rate(gateway_llm_latency_seconds_bucket[5m])))", "{{task}}")],
         "s", 16, y, w=8))

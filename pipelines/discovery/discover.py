@@ -84,7 +84,7 @@ async def write(run_id: str | None) -> tuple[int, int]:
     new = {}
     if run_id:
         new = {it["meta"]["category"]: it for it in BatchJob(run_id, STAGE).items.values()}
-    redis, os_client = Redis.from_url(s.redis_url), AsyncOpenSearch(s.opensearch_url, timeout=30)
+    redis, os_client = Redis.from_url(s.redis_url), AsyncOpenSearch(s.opensearch_hosts, timeout=30)
     try:
         stored = await _stored(redis, list(co))
         version, entries = int(time.time()), {}

@@ -22,6 +22,7 @@ class TaskRoute(BaseModel):
     mode: Literal["sync", "batch"] = "sync"
     timeout_s: float = 30.0
     escalate_on_invalid: bool = False
+    failover_max_per_hour: int | None = None  # cap on calls past the first model (cost guard); None = no cap
 
 
 class Routing(BaseModel):

@@ -73,6 +73,13 @@ groups:
         labels: {severity: critical}
         annotations:
           summary: "{{ $labels.job }}: {{ $value | humanizePercentage }} of requests are 5xx"
+      - alert: SearchDegraded
+        expr: sum by (mode) (rate(search_degraded_total[5m])) > 0
+        for: 2m
+        labels: {severity: critical}
+        annotations:
+          summary: "OpenSearch is failing: searches are being answered as '{{ $labels.mode }}'"
+          runbook: "partial = one retriever only; stale = saved pages of hot queries; unavailable = HTTP 503. See /readyz"
       - alert: ZeroResultRateHigh
         expr: search:zero_result_ratio:5m > 0.10 and search:requests:rate5m > 0.1
         for: 15m

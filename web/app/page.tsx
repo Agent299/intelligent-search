@@ -53,14 +53,21 @@ async function Results({ searchParams }: Pick<PageProps<"/">, "searchParams">) {
   try {
     res = await search(state, sessionId);
   } catch (e) {
-    const message = e instanceof SearchError && e.status === 422 ? e.message
-      : "The search service is unavailable. Is it running (make search)?";
+    const message = !(e instanceof SearchError) ? "The search service is unavailable. Is it running (make search)?"
+      : e.status === 503 ? "Search is temporarily unavailable. Please try again in a moment."
+      : e.message;
     return <p className="notice error" role="alert">{message}</p>;
   }
 
   const { pagination: pg } = res;
   return (
     <>
+      {res.degraded ? (
+        <p className="notice" role="status">
+          Search is running with reduced service. Some products may be missing, and prices or stock may be out of date.
+        </p>
+      ) : null}
+
       {res.correctedQuery ? (
         <p className="notice">
           Showing results for <strong>{res.correctedQuery}</strong>. You searched for “{state.q}”.

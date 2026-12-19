@@ -9,6 +9,7 @@ Two entry points:
 """
 
 import time
+from collections import deque
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -16,8 +17,8 @@ from anthropic.types.message_create_params import MessageCreateParamsNonStreamin
 from anthropic.types.messages.batch_create_params import Request
 from pydantic import BaseModel, ValidationError
 
+from common.breaker import CircuitBreaker, State
 from genai_gateway import metrics
-from genai_gateway.breaker import CircuitBreaker, State
 from genai_gateway.config import Routing, load_routing
 from genai_gateway.llm import LLMCaller, LLMResult, TransientLLMError
 from genai_gateway.tasks import TASKS, TaskSpec
@@ -27,7 +28,7 @@ _BREAKER_GAUGE = {State.closed: 0, State.half_open: 1, State.open: 2}
 
 class Attempt(BaseModel):
     model: str
-    outcome: str  # ok | invalid | timeout | error | refusal | truncated | skipped_open
+    outcome: str  # ok | invalid | timeout | error | refusal | truncated | skipped_open | skipped_budget
     latency_ms: float = 0.0
     reason: str | None = None
 
@@ -62,6 +63,7 @@ class Gateway:
     failure_threshold: int = 5
     reset_after_s: float = 30.0
     breakers: dict[str, CircuitBreaker] = field(default_factory=dict)
+    _failovers: dict[str, deque[float]] = field(default_factory=dict)  # task -> times of calls past the first model
 
     def breaker(self, model: str) -> CircuitBreaker:
         if model not in self.breakers:
@@ -87,6 +89,10 @@ class Gateway:
 
         for i, model in enumerate(route.chain):
             nxt = route.chain[i + 1] if i + 1 < len(route.chain) else None
+            if i > 0 and not self._failover_allowed(task, route.failover_max_per_hour):
+                attempts.append(Attempt(model=model, outcome="skipped_budget"))
+                metrics.REQUESTS.labels(task, model, "skipped_budget").inc()
+                break
             breaker = self.breaker(model)
             if not breaker.allow():
                 attempts.append(Attempt(model=model, outcome="skipped_open"))
@@ -95,7 +101,10 @@ class Gateway:
                 continue
             remaining = deadline - time.monotonic()
             if remaining <= 0.05:
+                breaker.release()
                 break
+            if i > 0:
+                self._failovers.setdefault(task, deque()).append(time.monotonic())
 
             t0 = time.monotonic()
             try:
@@ -106,6 +115,9 @@ class Gateway:
                 self._record(task, model, attempts, "error", t0, str(e))
                 self._escalate(task, model, nxt, "error")
                 continue
+            except BaseException:  # bad request or cancelled: not evidence about the model's health
+                breaker.release()
+                raise
             finally:
                 metrics.BREAKER.labels(model).set(_BREAKER_GAUGE[breaker.state])
             breaker.record_success()  # the provider answered; outcome below is about content
@@ -141,6 +153,15 @@ class Gateway:
         raise GatewayUnavailable(task, attempts)
 
     # -- helpers --
+
+    def _failover_allowed(self, task: str, cap: int | None) -> bool:
+        """Backup models cost more, so an outage of the first one must not turn into an open-ended bill."""
+        if cap is None:
+            return True
+        recent = self._failovers.setdefault(task, deque())
+        while recent and time.monotonic() - recent[0] > 3600:
+            recent.popleft()
+        return len(recent) < cap
 
     def _account(self, task: str, model: str, res: LLMResult) -> float:
         for kind, n in (("input", res.input_tokens), ("output", res.output_tokens),

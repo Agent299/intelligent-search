@@ -31,7 +31,7 @@ def run() -> tuple[int, int, int]:
         pass
     s = get_settings()
 
-    os_client = OpenSearch(s.opensearch_url, timeout=60)
+    os_client = OpenSearch(s.opensearch_hosts, timeout=60)
     actions = ({"_op_type": "update", "_index": PRODUCT_SEARCH_INDEX, "_id": pid,
                 "doc": {"static_score": state.static_score(pid, p)}} for pid, p in catalog.items())
     scored, _ = bulk(os_client, actions, chunk_size=1000, raise_on_error=False)

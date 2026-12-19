@@ -120,7 +120,7 @@ async def capture(queries: list[dict]) -> list[dict]:
     from search_service.vocab import build_spell_corrector
 
     s = get_settings()
-    os_client, redis = AsyncOpenSearch(s.opensearch_url, timeout=30), Redis.from_url(s.redis_url)
+    os_client, redis = AsyncOpenSearch(s.opensearch_hosts, timeout=30), Redis.from_url(s.redis_url)
     gateway = GatewayClient(s.genai_gateway_url)
     try:
         spell = await asyncio.to_thread(build_spell_corrector)

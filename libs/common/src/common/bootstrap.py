@@ -13,11 +13,15 @@ BUCKETS = ("datalake", "hotlist")
 
 
 async def ensure_topics() -> None:
+    copies = get_settings().kafka_replication
+    # with acks=all (the producers' setting) a write survives losing a broker once two copies have it
+    configs = {"min.insync.replicas": "2"} if copies >= 3 else None
     admin = AIOKafkaAdminClient(bootstrap_servers=get_settings().kafka_bootstrap)
     await admin.start()
     try:
         existing = set(await admin.list_topics())
-        missing = [NewTopic(t, num_partitions=3, replication_factor=1) for t in ALL_TOPICS if t not in existing]
+        missing = [NewTopic(t, num_partitions=3, replication_factor=copies, topic_configs=configs)
+                   for t in ALL_TOPICS if t not in existing]
         if missing:
             await admin.create_topics(missing)
     finally:

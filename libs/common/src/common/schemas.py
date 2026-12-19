@@ -49,6 +49,7 @@ class ServedBy(StrEnum):
     warm = "warm"
     fast_path = "fast_path"
     fallback = "fallback"
+    stale = "stale"    # OpenSearch down: the last good results of a hot query
 
 
 class SearchDebug(CamelModel):
@@ -83,6 +84,7 @@ class SearchResponse(CamelModel):
     pairs_well_with: list[ProductResult] = Field(default_factory=list)
     facets: SearchFacets | None = None          # over the top results (Phase 12 storefront)
     pagination: Pagination
+    degraded: bool | None = None                # true during an outage: partial results, or stale price and stock
     debug: SearchDebug | None = None
 
 

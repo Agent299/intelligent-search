@@ -27,5 +27,8 @@ class GatewayClient:
             return None
         return resp.json()
 
+    async def healthy(self) -> bool:
+        return (await self._client.get("/healthz")).status_code == 200
+
     async def aclose(self) -> None:
         await self._client.aclose()

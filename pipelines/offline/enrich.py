@@ -119,7 +119,7 @@ async def run() -> tuple[int, int]:
     rare = [q for q in queries if q.frequency < MIN_FREQUENCY]
 
     s = get_settings()
-    os_client, redis = AsyncOpenSearch(s.opensearch_url, timeout=30), Redis.from_url(s.redis_url)
+    os_client, redis = AsyncOpenSearch(s.opensearch_hosts, timeout=30), Redis.from_url(s.redis_url)
     try:
         engine = SearchEngine(Retriever(os_client), EmbeddingService(redis), spell, EventSink(None, None), s)
         await gate(frequent, engine)

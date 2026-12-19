@@ -6,6 +6,7 @@ reflects current price and stock; a small results cache sits in front of the hot
     L2             Redis `qcache:v1:{hash}`: top 20% queries that have a cached query, written by the hot-list job
     warm (exact)   OpenSearch `warm_query_cache` document id = query hash (batch + fallback write-backs)
     warm (similar) k-NN over the same index, cosine >= warm_tier_min_similarity
+    backup         Redis `backup:v1:`: last good products of hot queries, read only while OpenSearch is down
 
 Everything here is Tier 0 and fails open: a cache outage degrades to the fast path, never to an error.
 """
@@ -23,6 +24,7 @@ from redis.asyncio import Redis
 from common.normalize import query_hash
 from common.schemas import ServedBy
 from common.topics import WARM_QUERY_CACHE_INDEX
+from search_service.backend import SearchUnavailable
 
 log = logging.getLogger(__name__)
 
@@ -33,6 +35,8 @@ L2_TTL_S = 2 * 24 * 3600          # > the daily pipeline cadence; queries that l
 RESULTS_PREFIX = "results:v1:"
 RESULTS_INDEX_PREFIX = "results:idx:"  # product id -> results keys containing it (event-based purge)
 RESULTS_MAX_IDS = 200
+BACKUP_PREFIX = "backup:v1:"
+BACKUP_MAX_PRODUCTS = 48           # two storefront pages
 HOT_LIST_BUCKET, HOT_LIST_KEY = "hotlist", "hot_list.json"
 
 
@@ -71,11 +75,12 @@ class CachedResults:
 
 class QueryCache:
     def __init__(self, redis: Redis | None, os_client: AsyncOpenSearch | None, min_similarity: float,
-                 results_ttl_s: int):
+                 results_ttl_s: int, backup_ttl_s: int = 24 * 3600):
         self.redis = redis
         self.os_client = os_client
         self.min_similarity = min_similarity
         self.results_ttl_s = results_ttl_s
+        self.backup_ttl_s = backup_ttl_s
         self.hot: dict[str, dict] = {}  # L1: query -> hot-list record ({"query", "es_query"?, "related_searches"})
         self.hot_version = 0
 
@@ -129,6 +134,8 @@ class QueryCache:
         except NotFoundError:
             LOOKUPS.labels("warm_exact", "miss").inc()
             return None
+        except SearchUnavailable:  # logged once per failed call by the guard, not once per search
+            return None
         except Exception:
             log.warning("warm exact lookup failed", exc_info=True)
             return None
@@ -144,6 +151,8 @@ class QueryCache:
             resp = await self.os_client.search(index=WARM_QUERY_CACHE_INDEX, body={
                 "size": 1, "_source": {"excludes": ["embedding"]},
                 "query": {"knn": {"embedding": {"vector": vector, "k": 1}}}})
+        except SearchUnavailable:
+            return None
         except Exception:
             log.warning("warm similarity lookup failed", exc_info=True)
             return None
@@ -185,6 +194,35 @@ class QueryCache:
                 await pipe.execute()
         except Exception:
             log.warning("results cache write failed", exc_info=True)
+
+    # -- backup results (hot queries, OpenSearch outage only) --
+
+    @staticmethod
+    def backup_key(query: str, filters: dict, sort_by: str) -> str:
+        """Unlike results_key, without the hot-list version: a new list must not empty the backup."""
+        raw = json.dumps([query, filters, sort_by], sort_keys=True)
+        return f"{BACKUP_PREFIX}{hashlib.sha1(raw.encode()).hexdigest()}"
+
+    async def put_backup(self, key: str, ids: list[str], products: dict[str, dict]) -> None:
+        """Whole products, since hydrating ids is exactly what an outage prevents."""
+        head = [products[pid] for pid in ids[:BACKUP_MAX_PRODUCTS] if pid in products]
+        if self.redis is None or not head:
+            return
+        slim = [{**p, "description": (p.get("description") or "")[:301]} for p in head]  # the API shows 300
+        try:
+            await self.redis.set(key, json.dumps(slim), ex=self.backup_ttl_s)
+        except Exception:
+            log.warning("backup results write failed", exc_info=True)
+
+    async def get_backup(self, key: str) -> list[dict] | None:
+        if self.redis is None:
+            return None
+        try:
+            raw = await self.redis.get(key)
+        except Exception:
+            log.warning("backup results lookup failed", exc_info=True)
+            return None
+        return json.loads(raw) if raw else None
 
 
 def purge_results_for(redis_sync, product_id: str) -> int:

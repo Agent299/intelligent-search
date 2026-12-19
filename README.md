@@ -39,14 +39,15 @@ piece could be swapped for its production counterpart.
 21. [Spend log](#spend-log)
 22. [Decision log](#decision-log)
 23. [Problems hit and how they were fixed](#problems-hit-and-how-they-were-fixed)
-24. [Testing](#testing)
-25. [Make targets](#make-targets)
+24. [Surviving outages](#surviving-outages)
+25. [Testing](#testing)
+26. [Make targets](#make-targets)
 
 ---
 
 ## Progress tracker
 
-Last updated: **2026-10-16** (after Phase 12)
+Last updated: **2026-12-19** (after Phase 12 + [outage handling](#surviving-outages))
 
 | Phase | What it delivers | Status |
 |---|---|---|
@@ -75,7 +76,7 @@ complements mined from co-purchases (163 categories, +3.6 ms), and hot queries c
 M3 (Phases 5–7) is reached.** Results are now re-ranked by a LightGBM LambdaMART model (NDCG@10 0.557 → 0.766
 on held-out searches, < 2.5 ms per request), and a near-real-time detector caches trending hard queries within
 seconds, off the request path. **Milestone M4 (Phases 8–9) is reached.** Everything is observable: a provisioned
-Grafana dashboard (business, latency, caches, LLM, ranking, platform) and 17 alert rules. Evaluation is in place: a 147-query golden set graded by Opus, offline
+Grafana dashboard (business, latency, caches, LLM, ranking, platform) and 18 alert rules. Evaluation is in place: a 147-query golden set graded by Opus, offline
 NDCG@10 / Recall@50 for three system configurations, a pairwise LLM judge, a load test that meets the P90 and P99
 targets with room to spare, and integration tests against the live stack. **Milestone M5 (Phases 10–11) is
 reached.** The evaluation found that the LightGBM re-ranker, trained on synthetic clicks, hurt graded relevance;
@@ -165,7 +166,7 @@ genuinely complex work, ideally as an *escalation* after a cheap attempt fails a
 |---|---|---|
 | **0: Code** (free) | Python / SQL / OpenSearch, local embeddings, LightGBM | query normalization + spell correction (SymSpell over catalog vocabulary), cache keys and all cache tiers, log aggregation and query frequency, profile/context lookups, **compiling search queries (template, not LLM)**, taxonomy match by exact/alias/embedding, co-purchase mining, static ranking, personalized re-rank, confidence score, trend detection, related searches from logs, attributes already present in structured product data, embeddings |
 | **1: Cheap**: `claude-haiku-5-5`, effort `low` | Batch API offline; direct calls online | catalog attribute extraction, offline query segmentation, NRT lite segmentation, online fallback rewrite, choosing complements from a supplied list |
-| **2: Strong**: `claude-sonnet-5-5` | Batch API; escalation only | query expansion for head queries (top 20%, cached and reused), and retries when a Tier 1 answer fails validation |
+| **2: Strong**: `claude-sonnet-5-5` | Batch API; escalation only | query expansion for head queries (top 20%, cached and reused), retries when a Tier 1 answer fails validation, and standing in for Haiku on live rewrites during an outage (capped per hour) |
 | **3: Frontier**: `claude-opus-5-5` | low-volume offline | LLM-as-judge evaluation (≤ 500 sampled queries per run); golden-set relevance labels (drafts for human review, labeled once and reused) |
 
 Rules:
@@ -245,7 +246,7 @@ intelligent-search/
 │   ├── prompts/*.v1.j2           #   versioned prompt templates
 │   ├── tasks.py, schemas.py      #   task registry, I/O models, code-side guardrails
 │   ├── core.py                   #   routing, failover, breakers, budgets, cost; Batch API helpers
-│   ├── breaker.py, llm.py        #   circuit breaker; provider adapter
+│   ├── llm.py                    #   provider adapter (the circuit breaker is in common/breaker.py)
 │   ├── embed.py                  #   embedding service with Redis cache
 │   └── app.py                    #   FastAPI app
 ├── services/search_service/src/search_service/
@@ -362,7 +363,7 @@ hiding providers from the rest of the system.
 | `POST /v1/embed` `{"texts": [...], "kind": "query"\|"document"}` | local embeddings with a Redis cache |
 | `GET /v1/routing` | the task → model routing table |
 | `GET /v1/breakers` | circuit breaker state per model |
-| `GET /metrics`, `GET /healthz` | Prometheus metrics, liveness |
+| `GET /metrics`, `GET /healthz` | Prometheus metrics, liveness (the search service also has `/readyz`) |
 
 **Tasks**: `segment`, `expand_head`, `expand_tail`, `rewrite`, `nrt_segment`, `discover`, `judge`, `label`; plus
 `extract_attributes` (batch-only, used by ingestion).
@@ -499,7 +500,7 @@ because a slow good result beats a fast dead end.
 |---|---|---|
 | 1. Memo lookup | 0 | Redis `rewrite:v1:{query hash}`. A hit skips the LLM entirely (7-day TTL). "No usable rewrite" is also memoized (1-day TTL), so nonsense isn't paid for twice. Gateway *failures* are not memoized. |
 | 2. Candidate categories | 0 | The 20 taxonomy paths nearest the query embedding (in-memory matrix of 1,400+ path embeddings). |
-| 3. Rewrite | **1 (Haiku)** | Gateway `rewrite` task, 4 s budget. Returns keywords, attributes, categories; guardrails drop categories not in the candidates. |
+| 3. Rewrite | **1 (Haiku)** | Gateway `rewrite` task, 4 s budget; Sonnet stands in if Haiku is down. Returns keywords, attributes, categories; guardrails drop categories not in the candidates. |
 | 4. Compile | 0 | Code builds the query: any keyword must fully match; attributes and categories only **boost** (see decision 18). |
 | 5. Retry search | 0 | One BM25 query plus **one k-NN search per keyword**, fused with RRF. |
 | 6. Interleave | 0 | Round-robin across keywords, so a multi-intent query shows each need near the top. |
@@ -831,7 +832,7 @@ alerts are at **http://localhost:9090/alerts**.
 
 - `ops/prometheus/prometheus.yml` scrapes the search service, gateway, NRT detector, Redpanda, Redis (exporter) and
   itself; `ops/prometheus/alerts.yml` holds **14 recording rules** (one definition of every ratio, shared by the
-  dashboard and the alerts) and **17 alerts**, validated with `promtool`.
+  dashboard and the alerts) and **18 alerts**, validated with `promtool`.
 - Grafana is provisioned from `ops/grafana/provisioning/` (data source + dashboard folder); the dashboard JSON is
   generated by `ops/grafana/dashboard.py` (`make dashboard`). Firing alerts show as annotations on every panel.
 - Design: one y-axis per panel; each serving path and cache tier keeps the same color in every panel (pinned by
@@ -845,6 +846,7 @@ alerts are at **http://localhost:9090/alerts**.
 |---|---|---|
 | SearchLatencyP99High / P90High | P99 > 5 s for 5 min / P90 > 1 s for 10 min (the case study's NFRs) | critical / warning |
 | Http5xxRateHigh | > 5% of a service's requests are 5xx for 5 min | critical |
+| SearchDegraded | OpenSearch failing: partial, saved or no results, for 2 min | critical |
 | ZeroResultRateHigh, FallbackRateHigh | > 10% empty / > 20% LLM fallback for 15 min | warning |
 | SearchCTRDrop, SearchConversionDrop | 1 h rate > 30% below the same hour yesterday, for 30 min | warning |
 | AnalyticEventsFailing | events dropped (Kafka/Redis) for 10 min | warning |
@@ -1111,6 +1113,8 @@ comparable quality on spot checks); online rewrite **≈ $0.0001–0.0002 per fi
 | 43 | 2026-10-15 | Dashboard as code (`ops/grafana/dashboard.py`) with tests that every metric in the dashboard and alerts is exported, and that the committed JSON matches the generator | A renamed metric would otherwise leave an empty panel or an alert that can never fire, silently |
 | 44 | 2026-10-16 | Re-ranker trained on graded labels over captured serving candidates, not on synthetic clicks; Haiku grades training data, Opus grades the golden test set | The synthetic logs' shown lists don't resemble the retriever's candidates (Phase 11: the old model lost to retrieval order). Haiku agreed with Opus within one grade on 100% of 621 pilot products at ~1/22 the cost; the test set keeps the stronger grader |
 | 45 | 2026-10-17 | No full LLM-judge run; old vs new is the paired per-query NDCG over fully graded pools | Haiku as judge flipped with A/B order on 28% of queries (Opus 12%) and changed the headline; with every shown product graded, a code comparison answers the question for free, and the LLM judge's extra (holistic quality) isn't worth Sonnet/Opus prices for two near-tied systems |
+| 46 | 2026-12-19 | When OpenSearch is down, hot queries show saved pages marked `degraded`; everything else is a 503, not an empty page | Saved prices and stock can be wrong, so shoppers are told; an empty page would claim the shop doesn't sell it |
+| 47 | 2026-12-19 | Sonnet backs up Haiku for `rewrite`, capped at 200 calls an hour | Keeps the hard queries working through a Haiku outage without an open-ended bill (Sonnet costs ~20×) |
 
 ---
 
@@ -1138,10 +1142,58 @@ comparable quality on spot checks); online rewrite **≈ $0.0001–0.0002 per fi
 
 ---
 
+## Surviving outages
+
+What a shopper gets while a dependency is down. Every degraded response carries `degraded: true` (the storefront
+shows a notice) and is counted in `search_degraded_total{mode}`, which fires the `SearchDegraded` alert.
+
+| What fails | What happens |
+|---|---|
+| One of the two retrievers | The other one answers (`partial`). No LLM call: confidence is low because evidence is missing, not because the query is hard |
+| OpenSearch completely | Hot queries (the L1 hot list) get their last good page from Redis, up to 24 h old (`stale`). Everything else gets HTTP 503 with `Retry-After` |
+| Redis | Caches, personalization and "pairs well with" are skipped; each call gives up after 0.25 s |
+| Kafka | Searches are unaffected. A producer that was connected buffers briefly and reconnects; if Kafka was down at startup, the service keeps retrying (every 5–60 s). Lost events are counted |
+| Haiku | Sonnet writes the rewrite, at most 200 times an hour per gateway process (`failover_max_per_hour`), so an outage costs at most about $0.80/h. Errors fail over at once; timeouts use up the 4 s budget, so Sonnet takes over once the circuit breaker opens (5 failures) |
+| A burst of the same hard query | One LLM call, shared by every request waiting for it |
+
+**How it works.** `backend.py` puts a circuit breaker in front of OpenSearch: after 5 failures calls fail at once for
+5 s, then one trial call decides. Offline pipelines never accept partial results; they would mistake them for hard
+queries and pay an LLM for each.
+
+**Health checks.** `GET /healthz` is liveness (restart if it fails). `GET /readyz` is for the load balancer: it checks
+OpenSearch, Redis, Kafka and the gateway, and returns 503 only when the instance can answer nothing (OpenSearch *and*
+Redis down). One shared dependency failing must not take every instance out of rotation at once.
+
+**More than one copy of the data.** Set these in production, then run `make bootstrap`. The local stack has one node of
+each, so the defaults keep one copy.
+
+| Setting | Local default | Production |
+|---|---|---|
+| `OPENSEARCH_URL` | one node | several, comma-separated |
+| `OPENSEARCH_REPLICAS` | 0 | 1+ (needs 2+ nodes); also applied to existing indices |
+| `KAFKA_REPLICATION` | 1 | 3; new topics only, existing ones need a partition reassignment |
+
+**Live check (2026-12-19)**, on a separate instance with its own Kafka and Redis and a stand-in for the LLM gateway:
+
+| Outage | Result |
+|---|---|
+| OpenSearch refuses connections | hot query: same products in 3 ms; others: 503 in ~20 ms; normal ~5 s after it returned |
+| OpenSearch accepts connections but hangs | first search 4.0 s, then 503 in 3 ms once the breaker opened |
+| Redis stopped | HTTP 200 in 0.2–0.4 s |
+| 20 identical hard queries at once | 1 LLM call |
+| Kafka down at startup | reconnected by itself 39 s after Kafka started, no events lost after that |
+| Kafka restarted mid-run | searches answered; the 3 events sent meanwhile were delivered afterwards |
+
+**Not covered.** Running with replicas on a real multi-node cluster, and Sonnet standing in on the live API, are
+covered by unit tests only. Postgres must be up when the search service starts (spelling dictionary, taxonomy), but not
+after that. There is no second region and no second LLM provider.
+
+---
+
 ## Testing
 
 ```bash
-make test              # 127 unit tests, no network, API calls or writes to real infrastructure
+make test              # 152 unit tests, no network, API calls or writes to real infrastructure
 make test-integration  # 11 tests against the running stack (SEARCH_URL, default http://localhost:8000)
 make lint     # ruff
 ```
@@ -1180,6 +1232,8 @@ CUDA packages off the runners.
   nearest-rank percentiles, typo generation, stratified pilots, pooling order, the label guardrail (every product
   graded, unknown ids dropped), the judge mapping positions back to systems and counting order flips, and judge
   agreement between two runs (per judgment, where both decided, and per query with position bias cancelled).
+- `tests/test_outages.py`: the OpenSearch circuit breaker, partial / saved / 503 results, backups that are never degraded
+  or personalized, one LLM call for identical queries, Kafka reconnecting and lost events counted, readiness, replicas.
 - `tests/test_integration.py`: see [Phase 11](#phase-11-testing-and-evaluation-done); skipped unless `SEARCH_URL` is set.
 - `tests/test_gateway.py`: routing and cost policy, strict schemas, circuit breaker states, escalation on
   hallucinated taxonomy paths, breaker-open skipping, refusals, guardrails, judge, batch helpers, HTTP endpoints
