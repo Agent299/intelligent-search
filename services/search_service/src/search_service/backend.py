@@ -12,6 +12,14 @@ from common.breaker import CircuitBreaker
 log = logging.getLogger(__name__)
 
 
+def connect_opensearch(hosts: list[str], timeout_s: float, **kw: Any) -> AsyncOpenSearch:
+    """With several nodes, a call that fails or times out is tried on the others, and the client avoids the bad node
+    for a while. Without retry_on_timeout a frozen node (accepts connections, never answers) kept getting its share of
+    the calls, and those timeouts opened the circuit for the healthy nodes too. One node: no second wait."""
+    return AsyncOpenSearch(hosts, timeout=timeout_s, max_retries=max(1, len(hosts) - 1),
+                           retry_on_timeout=len(hosts) > 1, **kw)
+
+
 class SearchUnavailable(Exception):
     """OpenSearch can't answer right now (unreachable, timing out, overloaded, or circuit open)."""
 

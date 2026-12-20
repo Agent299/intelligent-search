@@ -6,7 +6,7 @@ import json
 import pytest
 from fastapi.testclient import TestClient
 from opensearchpy import ConnectionError as OpenSearchConnectionError
-from opensearchpy import NotFoundError, TransportError
+from opensearchpy import ConnectionTimeout, NotFoundError, TransportError
 from prometheus_client import REGISTRY
 from test_cache import PRODUCTS, FakeEmbeddings, FakeRetriever  # tests/ is on sys.path
 
@@ -15,7 +15,7 @@ from common.config import Settings
 from common.normalize import SpellCorrector
 from common.schemas import ServedBy
 from search_service.app import create_app
-from search_service.backend import GuardedOpenSearch, SearchUnavailable
+from search_service.backend import GuardedOpenSearch, SearchUnavailable, connect_opensearch
 from search_service.cache import QueryCache
 from search_service.engine import SearchEngine, SearchRequest
 from search_service.events import EventSink, keep_connecting
@@ -358,3 +358,53 @@ def test_replica_settings_reach_every_index_and_existing_ones_are_updated(monkey
 
 def test_several_opensearch_nodes_can_be_configured():
     assert Settings(opensearch_url="http://a:9200, http://b:9200").opensearch_hosts == ["http://a:9200", "http://b:9200"]
+
+
+class Node:
+    """A local HTTP server standing in for an OpenSearch node; a frozen one accepts connections and never answers."""
+
+    def __init__(self, frozen: bool):
+        self.frozen, self.calls = frozen, 0
+
+    async def _handle(self, reader, writer):
+        try:
+            while await reader.readuntil(b"\r\n\r\n"):
+                self.calls += 1
+                if not self.frozen:
+                    writer.write(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}")
+                    await writer.drain()
+        except (asyncio.IncompleteReadError, ConnectionError):
+            pass
+        finally:
+            writer.close()
+
+    async def __aenter__(self):
+        self.server = await asyncio.start_server(self._handle, "127.0.0.1", 0)
+        self.url = f"http://127.0.0.1:{self.server.sockets[0].getsockname()[1]}"
+        return self
+
+    async def __aexit__(self, *exc):
+        self.server.close()
+
+
+async def test_a_frozen_node_is_avoided_while_another_one_answers():
+    async with Node(frozen=True) as frozen, Node(frozen=False) as healthy:
+        client = connect_opensearch([frozen.url, healthy.url], timeout_s=0.2)
+        try:
+            for _ in range(6):
+                assert await client.get(index="i", id="1") == {}
+        finally:
+            await client.close()
+    assert frozen.calls <= 1
+    assert healthy.calls == 6
+
+
+async def test_a_single_frozen_node_is_not_waited_for_twice():
+    async with Node(frozen=True) as frozen:
+        client = connect_opensearch([frozen.url], timeout_s=0.2)
+        try:
+            with pytest.raises(ConnectionTimeout):
+                await client.get(index="i", id="1")
+        finally:
+            await client.close()
+    assert frozen.calls == 1
